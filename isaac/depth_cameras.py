@@ -37,6 +37,17 @@ History, in order, all from live testing this session (not guessed):
    The 5 camera prims are still created (useful for FOV-cone
    visualization and possible future RGB use) but are no longer in the
    active ranging path.
+5. Since ranging no longer touches cameras at all, the 5-camera/72deg
+   layout (sized for raycast-fan overlap reasons that no longer apply)
+   stopped having a reason to exist. Replaced with a 4-camera/90deg
+   front-right-back-left perimeter layout, matching how real AMR fleets
+   lay out identification cameras -- direct user instruction this
+   session, once camera use shifted from ranging to marker-based
+   identification/docking (see marker_docking.py). The front camera
+   (bearing 0) additionally gets RGB capture at a higher resolution than
+   the other 3 -- it's the one actually used for ArUco marker detection;
+   the other 3 stay at the original low-res depth-only config, doing
+   FOV-cone visualization only, same as before.
 """
 import math
 
@@ -61,13 +72,39 @@ CAMERA_MOUNT_RADIUS = 0.10  # small, equidistant offset from chassis
                              # clears the housing in every direction with
                              # zero added parallax error, since the
                              # offset is colinear with the ray itself.
-CAMERA_BEARINGS_DEG = [0.0, 72.0, 144.0, -144.0, -72.0]  # 360/5, one
-                             # camera dead-center on "forward" (bearing
-                             # 0) instead of straddling it between two
-                             # cameras' edges. Only used for the visual
-                             # camera rig now (FOV cones); ranging uses a
+CAMERA_BEARINGS_DEG = [0.0, 90.0, 180.0, -90.0]  # 360/4, front/left/
+                             # back/right -- standard AMR perimeter
+                             # layout (see module docstring item 5).
+                             # Only used for the visual camera rig now
+                             # (FOV cones) and, for the front one, real
+                             # RGB marker detection; ranging uses a
                              # dedicated raycast per queried angle, not
-                             # these 5 fixed bearings.
+                             # these fixed bearings.
+DETECTION_CAMERA_NAME = "C0"  # the front (bearing 0) camera -- the only
+                             # one that gets RGB capture + higher
+                             # resolution, since it's the one actually
+                             # used for ArUco marker detection
+                             # (marker_docking.py). The other 3 stay at
+                             # the original low-res depth-only config.
+DETECTION_CAM_RESOLUTION = (512, 512)  # sized empirically against this
+                             # scene's smallest real payload marker face
+                             # (see marker_docking.py) -- not guessed,
+                             # tune against a live detection test if
+                             # markers stop being found at the intended
+                             # docking range.
+CAMERA_YAW_CORRECTION_DEG = 90.0  # Isaac's Camera class, given
+                             # orientation=_yaw_quat(0) with NO parent
+                             # rotation, was empirically found (this
+                             # session, sweeping bearing 0/90/180 and
+                             # reading back the resulting world-frame
+                             # axes) to point local+X at world -Y, not
+                             # world +X -- a fixed -90deg offset from
+                             # this module's own bearing convention
+                             # (0deg = local+X = chassis forward).
+                             # Added back here so `bearing` continues to
+                             # mean what every other function in this
+                             # module (range_at_world_pose, the FOV cone
+                             # helper) already assumes it means.
 CAMERA_MOUNTS = [
     (f"C{i}", np.array([
         CAMERA_MOUNT_RADIUS * math.cos(math.radians(bearing)),
@@ -95,18 +132,21 @@ def _yaw_quat(deg):
     return np.array([math.cos(half), 0.0, 0.0, math.sin(half)])
 
 
-def add_depth_camera(base_link_path, name, translation, orientation, simulation_app):
+def add_depth_camera(base_link_path, name, translation, orientation, simulation_app,
+                      resolution=(128, 128), rgb=False):
     cam = Camera(
         prim_path=f"{base_link_path}/{name}",
         translation=translation,
         orientation=orientation,
         frequency=20,
-        resolution=(128, 128),
+        resolution=resolution,
     )
     cam.initialize()
     cam.set_clipping_range(near_distance=0.02, far_distance=50.0)
     cam.set_focal_length(10.5)  # ~90deg FOV
     cam.add_distance_to_camera_to_frame()
+    if rgb:
+        cam.add_rgb_to_frame()
     for _ in range(30):
         simulation_app.update()
     return cam
@@ -145,16 +185,38 @@ def verify_no_self_hit(base_link_path, max_check_dist=0.3, num_directions=24):
     return results
 
 
-def add_camera_rig(base_link_path, simulation_app, stage=None):
-    """Creates the 5 star-mounted camera prims (FOV-cone visualization
-    and possible future RGB use -- NOT the active ranging path, see
-    module docstring). If `stage` is given, also draws a best-effort FOV
+def add_camera_rig(base_link_path, simulation_app, stage=None, mount_yaw_offset_deg=0.0):
+    """Creates the 4 perimeter-mounted camera prims (FOV-cone
+    visualization; the front one also does real ArUco marker detection,
+    see DETECTION_CAMERA_NAME) -- NOT the active ranging path, see
+    module docstring. If `stage` is given, also draws a best-effort FOV
     cone per camera via debug_viz (never raises -- a cone failure just
-    logs and continues)."""
-    cams = [
-        add_depth_camera(base_link_path, f"DepthCamera_{name}", pos, _yaw_quat(bearing), simulation_app)
+    logs and continues). Returns a dict of {name: Camera}, e.g. cams["C0"]
+    for the detection camera, since callers now need to find a specific
+    one rather than just iterating all of them.
+
+    mount_yaw_offset_deg: the parent chassis's CURRENT world yaw
+    (degrees) at the moment this is called. Required for correct
+    chassis-relative mounting -- confirmed live this session that Isaac's
+    Camera class resolves `orientation` to an absolute WORLD orientation
+    at construction time (plus a fixed +90deg internal camera-convention
+    correction, CAMERA_YAW_CORRECTION_DEG below), NOT a parent-relative
+    offset the way a plain Xform child would be. Passing the chassis's
+    real boot yaw here (this scene's robot spawns at 180deg, not 0)
+    cancels that out so bearing 0 actually ends up facing
+    chassis-forward instead of a fixed world direction. Only matters for
+    cameras whose rendered image is actually read (today: just the front
+    detection camera) -- the FOV-cone debug visuals and the
+    raycast-based ranging are unaffected either way, since neither goes
+    through the Camera prim's own orientation."""
+    cams = {
+        name: add_depth_camera(
+            base_link_path, f"DepthCamera_{name}",
+            pos, _yaw_quat(bearing + mount_yaw_offset_deg + CAMERA_YAW_CORRECTION_DEG), simulation_app,
+            resolution=DETECTION_CAM_RESOLUTION if name == DETECTION_CAMERA_NAME else (128, 128),
+            rgb=(name == DETECTION_CAMERA_NAME))
         for name, pos, bearing in CAMERA_MOUNTS
-    ]
+    }
     verify_no_self_hit(base_link_path)
     if stage is not None:
         for name, pos, bearing in CAMERA_MOUNTS:

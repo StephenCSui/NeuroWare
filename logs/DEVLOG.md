@@ -812,3 +812,68 @@ Item 1 (other payload objects) fully done, live-verified, ready to commit. Item 
 2. Real fix for environment reactivity (item 2) — likely either strengthening the proactive lookahead to catch new obstacles before the robot gets close enough to need backoff at all, or a properly-verified backoff redesign done with a clean test protocol from the start (clear all control files every boot).
 3. Two robots (item 3), unchanged from before — `/Cube_01` (13.44kg) is the target object.
 4. Carried over: shelf-1 exit soft-cost-zone clearance, backoff retreat-direction unreliability, the unconfirmed "270° turn" anomaly, `sudo dmesg` after a future crash, phase-two friction-based holding, the pygame transport-negotiation port, RL decision layer, un-version-controlled robot asset fixes, `nav2_params_robot1.yaml`'s ~250 dead config lines, waypoint-count before/after measurement (not yet taken).
+
+---
+
+## Session 19 — NeuroWare (2026-08-22)
+
+### What was done
+Live-tested the proactive-replan mechanism (`_lookahead_check`, built Session 16) that Session 18 had flagged as the leading candidate for fixing environment reactivity, first headless then in the GUI so it could actually be watched happen. Also found and fixed a real dead-asset bug in the scene file while investigating an unrelated viewport-clutter question, and learned some hard lessons about live-testing methodology along the way.
+
+**Proactive replan, re-confirmed live, twice.** Sent the empty-handed robot across open space via `/goal_pose`, dropped a real obstacle mid-corridor via the existing `SPAWN_OBSTACLE_FILE` remote hook once it was underway, and watched the sequence both times: the tick-by-tick reactive stop tripped first (it's the faster check — every tick vs. the proactive check's ~2s/1Hz debounce), but the proactive lookahead fired on the very next costmap cycle immediately after, replacing the stale 2-waypoint path with a real multi-waypoint detour. Both runs then completed the remaining waypoints with zero further stops and landed on the goal within a centimeter. This matches Session 18's [WORTH EXPLORING] direction 1 exactly — the existing proactive mechanism handles "obstacle appears mid-route" cleanly once it has evidence, without needing the backoff redesign that was reverted last session. Not yet tested: an obstacle placed close enough that the reactive stop trips and the robot is *already* backing off before the proactive check ever gets a look — this session's two runs both had the proactive replan arrive within ~1-3s of the reactive trip, not a case where backoff alone had to carry the recovery.
+
+**Dead-asset cleanup: 5 stale `Camera` prims removed from `isaac/test/two_robot_two_shelf.usd`.** While investigating unexplained extra lines in the viewport (thought at first to be `debug_viz`'s `CameraFOV` group, then Kit's native camera gizmos — neither toggle touched them), found via the Stage panel that the scene actually had 10 `Camera` prims under `.../base_link`, not the 5 the current code creates: `DepthCamera`, `DepthCamera_FL`, `DepthCamera_FR`, `DepthCamera_RL`, `DepthCamera_RR` (leftovers from the single-center-mount and 4-corner-mount design iterations documented in `depth_cameras.py`'s own docstring, both superseded before this project's git history begins) sitting alongside the current `DepthCamera_C0`-`C4`. Confirmed via grep these 5 old names are referenced nowhere in any current script, then removed them with a standalone `Usd.Stage` edit script (needed a full headless `SimulationApp` boot — bare `pxr` isn't importable without Kit's plugin bootstrap even via `python.sh`). Confirmed afterward that the current `C0`-`C4` rig was never baked into the file at all (created fresh at runtime every boot by `depth_cameras.py`), so there was nothing else at risk. Original file backed up to scratchpad (not committed) before editing.
+
+**Live-testing/recording methodology, learned the hard way over several reset cycles:**
+- Kit's Stop/Play does not undo runtime-created prims — the `SPAWN_OBSTACLE_FILE` marker is a real prim added via the USD API after Play starts, and Stop only reverts simulated transforms on things that existed at Play-time. A real "reset" between takes needs a full process kill + relaunch, not Stop/Play.
+- Closing the Isaac Sim window kills the whole process, not just hides it — every "reopen" was a full relaunch, no cheap resume.
+- Cross-tool-call position polling is unreliable for timing a live trigger: each separate check-then-decide round trip carries multi-second assistant-side latency, which at 0.3 m/s is enough for the robot to travel past a chosen spawn point before the obstacle actually appears (this is exactly what happened on the first take attempt — "the object dropped after the robot passed through it"). Fixed by moving the poll-and-trigger logic into a single atomic script (one tool call, tight loop, no round trips) that computes the spawn point relative to the robot's live position at write-time instead of guessing a fixed corridor coordinate in advance.
+
+### What worked
+- Testing the proactive-replan mechanism live instead of just trusting the Session 18 note that it was "confirmed reliable" — seeing the actual reactive-then-proactive handoff sequence in the logs (and then in the GUI) is a stronger form of confirmation than a prior session's summary.
+- Grepping for a suspect prim's name across every current script before deleting it, rather than assuming it's dead from the Stage panel alone.
+- Collapsing a live-trigger's polling and decision into one atomic script once the multi-call version proved unreliable — eliminated the timing bug entirely rather than just tuning around it.
+
+### What did not work
+- Guessing at which Kit UI toggle controlled the mystery viewport lines from description alone (tried `CameraFOV` debug-vis visibility, then the "Show By Type -> Cameras" filter) — both guesses were wrong. The screenshot the user sent, showing the actual Stage tree, is what actually resolved it (10 real `Camera` prims, not a visualization toggle at all).
+- Spawning the obstacle at a fixed, pre-guessed corridor coordinate for a recorded take — worked fine for the non-recorded diagnostic runs earlier in the session (timing didn't matter), but visibly failed once the exact moment/position mattered for video, both from cross-call polling latency and from picking a point without accounting for how much of the multi-second delay would be spent turning in place before the drive leg even starts.
+
+### Current state
+Proactive replan is now re-confirmed live and looks like the real answer to Session 18's open item 2, pending a test of the close-range case (reactive-trip-before-proactive-evidence). The scene asset is cleaner (5 dead prims gone). A clean, recorded demonstration of the reactive/proactive sequence was still in progress at the time of this log update.
+
+### Next steps
+1. Finish the recorded demonstration take (obstacle spawn now correctly computed live, 1m ahead of the robot's actual position once past the turn phase).
+2. Test the close-range case deliberately: an obstacle placed near enough that reactive backoff has to run for a bit before the proactive check gets a chance, to see whether the combination still recovers cleanly or whether the Session 18 backoff concerns resurface.
+3. Cargo-drop ramp fix: still only validated on `/Cube_02` (Session 18) — `/Cylinder`/`/Cube` and more repetitions remain untested.
+4. Two robots (item 3), unchanged — `/Cube_01` (13.44kg) is the target object.
+5. Carried over: shelf-1 exit soft-cost-zone clearance, backoff retreat-direction unreliability, the unconfirmed "270° turn" anomaly, `sudo dmesg` after a future crash, phase-two friction-based holding, the pygame transport-negotiation port, RL decision layer, `nav2_params_robot1.yaml`'s ~250 dead config lines, waypoint-count before/after measurement (not yet taken).
+
+---
+
+## Session 20 — NeuroWare (2026-08-22)
+
+### What was done
+Conversation-driven exploration of why cameras aren't used for ranging (answered from `depth_cameras.py`'s own documented history — rendered depth was unreliable, PhysX raycast replaced it), which led into how real AGVs/AMRs actually use cameras (secondary sensor for identification/docking, not primary ranging) and a decision to pursue that as a real feature: **ArUco fiducial-marker docking**, replacing the privileged final-approach position query in `shelf_transfer_task.py` (`query_prim_odom_xy`, which reads an object's exact USD transform directly — a bigger "cheat" than raycast ranging, since no real robot gets that) with genuine camera-based detection for the last-mile approach.
+
+**Camera rig simplified and corrected.** Per direct instruction, reduced the rig from 5 cameras at 72° (sized for the old, abandoned camera-ranging design) to 4 at 90° (front/right/back/left) — a standard AMR perimeter layout, matching how real fleets lay out identification cameras now that ranging is 100% PhysX and cameras have no ranging role left. The front camera additionally got RGB capture + higher resolution (512x512 vs. the other three's 128x128), since it's the one actually meant to do marker detection.
+
+**Found and fixed a real latent bug while building this**: Isaac's `Camera` class resolves its `translation`/`orientation` constructor args to an absolute world pose at construction time, not a parent-relative offset — confirmed empirically by sweeping bearing values and reading back the camera's actual world-frame axes. This scene's robot spawns at 180° yaw, not 0°, so every camera in the rig has been mounted at a fixed world bearing offset from what its "bearing" was supposed to mean, since boot. This was invisible until now because nothing ever read an actual camera image (ranging is raycast, FOV-cone visuals use separate direct-rotation math) — it only became relevant building the first real image-reading consumer. Fixed with a `mount_yaw_offset_deg` parameter that compensates using the chassis's real boot yaw.
+
+**Marker detection itself: drafted, not working yet.** New `isaac/marker_docking.py` generates ArUco marker textures, tags each known payload object with textured marker planes (sized to real per-object geometry, queried live — some objects have thin faces as small as 0.03m half-extent, capping marker size well below initial assumptions), and includes a `cv2.aruco` + `solvePnP`-based detection function. An isolated smoke test (marker + camera, no live robot) got the camera orientation verified correct, but the captured RGB frames come back with no scene geometry visible at all — blank under the default renderer, and still missing the actual cube even after switching to the `MinimalRendering` config `camera_calibration.py` already uses successfully for depth capture. Root cause not found. Nothing wired into `nav2_bridge_robot1.py` or `shelf_transfer_task.py` — this stayed in the drafting/smoke-test stage.
+
+Session ended at user's request with the render issue unresolved.
+
+### What worked
+- Reusing the existing front camera in the rig for marker detection rather than adding a dedicated 5th one, once ranging's role in camera count was fully retired.
+- Sweeping bearing values (0/90/180) and reading back a fresh camera's actual world-frame basis vectors to empirically pin down the Camera class's real orientation convention, instead of guessing from documentation/assumption — this is what surfaced the 180°-spawn-yaw mounting bug, which would otherwise have silently broken marker detection with no clear symptom.
+
+### What did not work
+- Getting real RGB scene content out of a headless camera capture — blank/near-blank frames under the default renderer, still no cube visible after matching `camera_calibration.py`'s known-working `MinimalRendering` launch config. Unresolved at session end.
+
+### Current state
+Camera rig change (5->4, 90° layout, front camera RGB+higher-res) and the orientation-mount bug fix are both real, working changes, independent of marker detection's fate. Marker docking itself (`marker_docking.py`) is an unverified draft — marker generation and USD material/geometry authoring are done, but detection has never succeeded end-to-end due to the blank-frame rendering issue. Not wired into any live control path.
+
+### Next steps
+1. If marker docking is picked back up: root-cause the blank-RGB-frame issue (try more warmup frames, check lighting/dome setup, try the full RTX renderer instead of MinimalRendering, or capture from the existing depth channel first to confirm ANY channel shows real geometry) before continuing.
+2. Otherwise: `isaac/marker_docking.py` is a parked, non-wired draft — safe to revisit or discard.
+3. Carried over, unchanged from Session 19: finish/attempt the recorded reactive/proactive demonstration, test the close-range reactive/proactive interaction, cargo-drop ramp fix validation on `/Cylinder`/`/Cube` and more `/Cube_02` repetitions, two-robot transfer for `/Cube_01`, shelf-1 exit soft-cost-zone clearance, backoff retreat-direction unreliability, the unconfirmed "270° turn" anomaly, phase-two friction-based holding, the pygame transport-negotiation port, RL decision layer, `nav2_params_robot1.yaml`'s ~250 dead config lines, waypoint-count before/after measurement.
